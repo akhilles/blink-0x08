@@ -190,6 +190,51 @@ static void system_init(void) {
     FLASH_ACR = FLASH_ACR_LATENCY_4WS | FLASH_ACR_PRFTEN | FLASH_ACR_ICEN | FLASH_ACR_DCEN;  // 4 wait states, enable caches
 }
 
+/*
+External Source:
+  HSE = 24 MHz (bypass mode enabled)
+    -> RCC_PLLCKSELR: PLLSRC=HSE, DIVM = 3
+       f_pllin = 24 MHz / 3 = 8 MHz
+
+PLL1:
+  N = 100  -> VCO = f_pllin * N = 8 MHz * 100 = 800 MHz
+  P = 2    -> PLL1_P = 800 / 2 = 400 MHz  --> selected as SYSCLK
+  Q = 8    -> PLL1_Q = 800 / 8 = 100 MHz  --> peripheral use (if needed)
+  (R unused)
+
+System / Bus Prescalers:
+  SYSCLK = 400 MHz
+    D1CPRE = /1  -> c_ck (CPU/ICode/DCode clock) = 400 MHz
+    HPRE   = /2  -> hclk (AHB clock)             = 200 MHz
+
+  D2 domain:
+    PPRE1 = /2   -> pclk1 = 100 MHz
+    PPRE2 = /2   -> pclk2 = 100 MHz
+
+  D3 domain:
+    PPRE  = /2   -> pclk3 = 100 MHz
+
+Flash & Power:
+  VOS = Scale 1 (wait for ACTVOSRDY)
+  FLASH_ACR: LATENCY=4WS, PRFTEN=1, ICEN=1, DCEN=1
+
+SysTick:
+  CLKSOURCE = processor clock (set in SYSTICK_CSR)
+  24-bit reload counter => max single-shot delay:
+    T_max ≈ (2^24) / f_systick
+      = 41.94 ms at 400 MHz
+      = 77.25 ms at 200 MHz
+      = 241.42 ms at 64 MHz
+  => For longer delays, split into ≤0xFFFFFF-tick chunks.
+
+GPIO:
+  GPIOE clock enabled, PE3 configured as push-pull output (LED)
+
+Notes:
+  - After selecting SYSCLK=PLL1 (RCC_CFGR.SW = 0b11), it's best practice to wait
+    until RCC_CFGR.SWS == 0b11 before proceeding.
+  - If SWS != 0b11, the core may still be running from HSI (64 MHz).
+*/
 static void clock_config(void) {
     // Enable 24MHz HSE (external clock, bypass mode)
     RCC_CR |= RCC_CR_HSEBYP | RCC_CR_HSEON;
@@ -210,12 +255,14 @@ static void clock_config(void) {
     RCC_CR |= RCC_CR_PLL1ON;
     WAIT_FOR(RCC_CR & RCC_CR_PLL1RDY, "FAULT: PLL1 failed to lock");
 
-    // Switch SYSCLK to PLL1-P
-    RCC_CFGR |= RCC_CFGR_SW_PLL1;
     // SYSCLK=400MHz, HCLK=SYSCLK/2=200MHz, APB1/2/3=HCLK/2=100MHz
     RCC_D1CFGR = RCC_D1CFGR_D1CPRE_DIV1 | RCC_D1CFGR_HPRE_DIV2 | RCC_D1CFGR_D1PPRE_DIV2;
     RCC_D2CFGR = RCC_D2CFGR_D2PPRE1_DIV2 | RCC_D2CFGR_D2PPRE2_DIV2;
     RCC_D3CFGR = RCC_D3CFGR_D3PPRE_DIV2;
+
+    // Switch SYSCLK to PLL1-P
+    RCC_CFGR |= RCC_CFGR_SW_PLL1;
+    WAIT_FOR(RCC_CFGR & RCC_CFGR_SWS_PLL1, "FAULT: SYSCLK failed to switch to PLL1");
 }
 
 static void gpio_config(void) {
@@ -227,25 +274,20 @@ static void gpio_config(void) {
     GPIOE_OSPEEDR &= ~(3 << (RED_LED_PIN * 2));
 }
 
-static void delay_us(U32 us) {
-    U32 ticks = ((U64)us * SYSTICK_FREQ) / 1000000;
-    if (ticks > 1) {
-        SYSTICK_RVR = ticks - 1;
+static void delay_us(U64 us) {
+    U64 ticks = (us * SYSTICK_FREQ) / 1000000ULL;
+    while (ticks) {
+        U32 chunk = (ticks > 0xFFFFFFu) ? 0xFFFFFFu : (U32)ticks;
+        SYSTICK_RVR = chunk - 1;
         SYSTICK_CVR = 0;
         SYSTICK_CSR = SYSTICK_CSR_CLKSOURCE | SYSTICK_CSR_ENABLE;
-        while (!(SYSTICK_CSR & (1 << 16)));  // Poll until counter wraps (COUNTFLAG set)
-        SYSTICK_CSR = 0;  // Disable counter
+        while (!(SYSTICK_CSR & (1u << 16))) { /* wait COUNTFLAG */ }
+        SYSTICK_CSR = 0;
+        ticks -= chunk;
     }
 }
 
-static void delay_ms(U32 ms) {
-    // Handle large delays by breaking into smaller chunks
-    while (ms > 4294) {
-        delay_us(4294000);  // ~4.3 seconds max per chunk
-        ms -= 4294;
-    }
-    delay_us(ms * 1000);
-}
+static void delay_ms(U32 ms) { delay_us((U64)ms * 1000u); }
 
 void Reset_Handler(void) {
     U32* src  = &_sidata;
